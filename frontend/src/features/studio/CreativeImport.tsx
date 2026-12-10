@@ -36,6 +36,14 @@ import { useTranscriptionRecovery } from './useTranscriptionRecovery'
 import UrlPreview, { shouldSuggestFirstWindow, type UrlInspectPreview } from './UrlPreview'
 import BatchVideoImport, { batchSession } from './BatchVideoImport'
 import type { DurableImportQueue } from './batchImportQueue'
+import {
+  discardNativeImportSelections,
+  listenNativeFileDrop,
+  nativeDesktopAvailable,
+  pickNativeImportFiles,
+  readNativeSubtitle,
+  type NativeImportCandidate,
+} from './nativeImport'
 import './studio.css'
 import './quick-output.css'
 
@@ -225,6 +233,9 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
     return typeof incoming === 'string' ? incoming : ''
   })
   const [file, setFile] = useState<File | null>(restored?.file || null)
+  const fileRef = useRef<File | null>(file)
+  fileRef.current = file
+  const nativeDropInspections = useRef(new Map<string, File | null>())
   const replayFile = useRef<{ file: File; source: ReplayFileSource; replay?: ChannelReplay } | null>(null)
   const [remote, setRemote] = useState<RemoteReplay>()
   const effectiveSource: 'link' | 'file' = source === 'link' ? 'link' : 'file'
@@ -758,14 +769,39 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
     batchSession.add(files, { options: batchOptions, platforms })
     setBatchActive(true)
   }
+  const pickNativeVideos = (candidates: NativeImportCandidate[]) => {
+    if (starting.current || !candidates.length) return
+    setPending(null); clearPreview(); setFile(null); setSubtitle(null); setRemote(undefined)
+    const batchOptions = autoEditFlag ? { ...options, workflow_mode: workflowMode, motion_skin: motionSkin } : options
+    if (!batchSession.addNative(candidates, { options: batchOptions, platforms })) {
+      void discardNativeImportSelections(candidates.map(candidate => candidate.selection_id))
+      return
+    }
+    setBatchActive(true)
+  }
+  const chooseVideos = async () => {
+    if (!nativeDesktopAvailable()) {
+      videoInput.current?.click()
+      return
+    }
+    try {
+      pickNativeVideos(await pickNativeImportFiles())
+    } catch (cause) {
+      setError(errorText(cause))
+    }
+  }
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault()
     setDragging(false)
     const dropped = [...event.dataTransfer.files]
-    if (dropped.length) { pickVideos(dropped); return }
     const text = event.dataTransfer.getData('text/uri-list') || event.dataTransfer.getData('text/plain')
     const extracted = parseImportUrl(text)
     if (extracted) arm('paste', { url: extracted })
+    // Tauri's native event owns real file paths; consumed HTML5 files in the
+    // same round would create duplicate queue items. Text-only URL drops still
+    // follow the ordinary paste path above.
+    if (nativeDesktopAvailable() && dropped.length) return
+    if (dropped.length) pickVideos(dropped)
   }
   const names = platforms.map(platformLabel).join(uiLocale().toLowerCase().startsWith('zh') ? '、' : ', ')
   const youtubeLongOnlyTooShort = longGate.durationSec != null && longGate.durationSec < YOUTUBE_LONG_MIN_SEC && platforms.length > 0 && platforms.every(platform => platform === 'youtube_long')
@@ -836,6 +872,75 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
       window.removeEventListener('focus', onFocus)
     }
   }, [remoteQueueRevision, readiness?.persistent_batch_import])
+  useEffect(() => {
+    if (!nativeDesktopAvailable()) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void listenNativeFileDrop(event => {
+      if (disposed) return
+      if (event.type === 'enter' || event.type === 'over') {
+        setDragging(true)
+        return
+      }
+      if (event.type === 'inspect_start') {
+        if (event.inspection_id) {
+          nativeDropInspections.current.set(event.inspection_id, fileRef.current)
+          while (nativeDropInspections.current.size > 16) {
+            const oldest = nativeDropInspections.current.keys().next().value
+            if (!oldest) break
+            nativeDropInspections.current.delete(oldest)
+          }
+        }
+        return
+      }
+      if (event.type === 'leave') {
+        setDragging(false)
+        return
+      }
+      setDragging(false)
+      const candidates = event.candidates || []
+      const subtitles = event.subtitles || []
+      const inspectedVideo = event.inspection_id
+        ? nativeDropInspections.current.get(event.inspection_id)
+        : fileRef.current
+      if (event.inspection_id) nativeDropInspections.current.delete(event.inspection_id)
+      if (candidates.length) {
+        if (subtitles.length) void discardNativeImportSelections(subtitles.map(item => item.selection_id))
+        pickNativeVideos(candidates)
+        return
+      }
+      if (subtitles.length) {
+        if (subtitles.length !== 1 || !inspectedVideo || fileRef.current !== inspectedVideo) {
+          void discardNativeImportSelections(subtitles.map(item => item.selection_id))
+          setError('batchImport.subtitleInvalid')
+          return
+        }
+        const subtitle = subtitles[0]
+        const selectedVideo = fileRef.current
+        const ticket = ++subtitleReadTicketRef.current
+        void readNativeSubtitle(subtitle.selection_id)
+          .then(async bytes => {
+            if (subtitleReadTicketRef.current !== ticket || fileRef.current !== selectedVideo) return
+            const body = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+            attachSubtitle(new File([body], subtitle.name, { type: 'text/plain' }))
+          })
+          .catch(cause => setError(errorText(cause)))
+        return
+      }
+      if (event.error) setError(errorText(event.error))
+    }).then(stop => {
+      if (disposed) stop()
+      else {
+        unlisten = stop
+      }
+    }).catch(() => {
+      // Browser and old desktop shells keep the HTML5 drop fallback.
+    })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [options, platforms, workflowMode, motionSkin, autoEditFlag])
   const remoteBatches = Array.isArray(remoteQueue?.batches) ? remoteQueue.batches : []
   const remoteQueueCount = remoteBatches.reduce((count, batch) => count + (Array.isArray(batch.items) ? batch.items.length : 0), 0)
   const remoteActiveCount = remoteBatches.reduce((count, batch) =>
@@ -936,7 +1041,11 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
             <p className="ac-dropzone-hint">{t('batchImport.dropHint')}</p>
             <label className="studio-field ac-dropzone-field"><span className="studio-sr">{t("视频链接")}</span><textarea placeholder={t("粘贴 B 站或 YouTube 视频链接")} value={url} onChange={event => { setPending(null); clearPreview(); setUrl(event.target.value); if (event.target.value) { setFile(null); setSource('link') } }} onBlur={event => { const value = event.target.value.trim(); if (importUrlKind(value)) void runInspect(value, 'blur') }} disabled={busy}/></label>
             {file && <p className="ac-dropzone-file"><span>{file.name}</span><button type="button" className="studio-link" disabled={busy} onClick={() => setFile(null)}>{t('移除')}</button></p>}
-            <label className="studio-link ac-dropzone-file-label">{t('batchImport.choose')}<input type="file" multiple aria-label={t("视频文件")} accept="video/mp4,video/webm,video/quicktime,.mkv,.avi,.m4v,.flv,.ts,.mts,.m2ts,.mpg,.mpeg,.wmv" disabled={busy} onChange={event => { const picked = [...(event.target.files || [])]; event.target.value = ''; pickVideos(picked) }}/></label>
+            <label className="studio-link ac-dropzone-file-label" onClick={event => {
+              if (!nativeDesktopAvailable()) return
+              event.preventDefault()
+              void chooseVideos()
+            }}>{t('batchImport.choose')}<input type="file" multiple aria-label={t("视频文件")} accept="video/mp4,video/webm,video/quicktime,.mkv,.avi,.m4v,.flv,.ts,.mts,.m2ts,.mpg,.mpeg,.wmv" disabled={busy} onChange={event => { const picked = [...(event.target.files || [])]; event.target.value = ''; pickVideos(picked) }}/></label>
           </div>}
           <div style={{ marginTop: 10 }}>{replayPicker}</div>
         </> : <>
@@ -961,6 +1070,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
                 <Btn size="sm" disabled={busy} aria-describedby="studio-video-formats" onClick={() => videoInput.current?.click()}>
                   {file ? t('换一个视频') : t('选择一段视频')}
                 </Btn>
+                {nativeDesktopAvailable() && <Btn size="sm" disabled={busy} onClick={() => void chooseVideos()}>{t('batchImport.title')}</Btn>}
                 <small id="studio-video-formats">MP4 / MOV / MKV / WEBM / AVI</small>
               </div>
             ) : selectedReplayTitle ? (
@@ -1243,6 +1353,13 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
                     disabled={busy}
                     onClick={() => videoInput.current?.click()}
                   >{t('本地文件')}</button>
+                  {nativeDesktopAvailable() && <button
+                    type="button"
+                    className="ac-launcher-source-btn"
+                    data-testid="launcher-native-batch-btn"
+                    disabled={busy}
+                    onClick={() => void chooseVideos()}
+                  >{t('batchImport.title')}</button>}
                   <button
                     type="button"
                     className="ac-launcher-source-btn"
